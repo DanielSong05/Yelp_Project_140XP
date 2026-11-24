@@ -1,0 +1,21 @@
+# Yelp data stays off GitHub (too large, and Yelp's terms do not allow sharing it)
+code/data/
+
+# R and RStudio
+.Rproj.user/
+.Rhistory
+.RData
+Rplots.pdf
+
+# LaTeX build files
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.nav
+*.out
+*.snm
+*.toc
+*.synctex.gz

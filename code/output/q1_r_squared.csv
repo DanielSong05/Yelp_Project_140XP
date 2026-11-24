@@ -1,0 +1,5 @@
+"model","r_squared"
+"category only",0.0637113091765464
+"price only",0.0107439079791795
+"category + price",0.0725070404439976
+"category x price",0.0779022768472849
