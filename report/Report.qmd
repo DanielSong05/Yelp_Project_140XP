@@ -1,0 +1,582 @@
+---
+title: "What Is Associated with a Business's Yelp Star Rating?"
+author:
+  - "Mattin Aframian"
+  - "Pradyun Sathish"
+  - "Daniel Song"
+  - "Tim Chen"
+  - "Jonathan Choi"
+  - "Deven Lathiya"
+format:
+  typst:
+    papersize: us-letter
+    margin:
+      top: 0.75in
+      bottom: 1in
+      x: 0.625in
+    columns: 2
+    page-numbering: "1"
+    template-partials:
+      - typst-template.typ
+      - typst-show.typ
+crossref:
+  fig-title: "Fig."
+  fig-prefix: "Fig."
+execute:
+  echo: false
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    dev: png
+    dpi: 300
+---
+
+```{r}
+#| label: setup
+# Reads the tables written by code/01, 03 and 04. Run those scripts first (from the project root).
+library(dplyr); library(ggplot2); library(knitr); library(car)
+theme_set(theme_minimal(base_size = 8))
+navy <- "#1F3A5F"; red <- "#C8102E"
+out <- function(f) read.csv(file.path("../code/output", f), check.names = FALSE)
+biz <- read.csv("../code/data/business_clean.csv")
+f1 <- function(x) formatC(x, format = "f", digits = 1)
+f2 <- function(x) formatC(x, format = "f", digits = 2)
+f3 <- function(x) formatC(x, format = "f", digits = 3)
+big <- function(x) format(x, big.mark = ",", trim = TRUE)
+pct <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d), "%")
+
+cat_means <- out("q1_category_means.csv"); price_means <- out("q1_price_means.csv")
+r2 <- out("q1_r_squared.csv"); price_adj <- out("q1_price_adjusted.csv")
+ex_cat <- out("extreme_by_category.csv"); ex_vol <- out("extreme_by_review_group.csv")
+bias_cat <- out("q1_bias_by_category.csv"); bias_sum <- out("q1_bias_summary.csv"); cover <- out("q1_bias_coverage.csv")
+vol <- out("q2_review_groups.csv"); age_vol <- out("q2_age_by_volume.csv"); age_cor <- out("q2_age_correlation.csv")
+spread_age <- out("q2_spread_by_age.csv"); spread_mod <- out("q2_spread_model.csv"); first_k <- out("q2_first_k.csv")
+rev_stars <- read.csv("../code/data/review_stars_by_year.csv")
+n_reviews <- sum(rev_stars$n)
+extreme_all <- sum(rev_stars$n[rev_stars$stars %in% c(1, 5)]) / n_reviews
+five_share <- sum(rev_stars$n[rev_stars$stars == 5]) / n_reviews
+
+# F tests that the scripts print but do not save
+m_cat <- lm(stars ~ category_group, biz); m_price <- lm(stars ~ price, biz)
+m_both <- lm(stars ~ category_group + price, biz); m_int <- lm(stars ~ category_group * price, biz)
+F_cat <- anova(m_price, m_both)$F[2]; F_price <- anova(m_cat, m_both)$F[2]; F_int <- anova(m_both, m_int)$F[2]
+lev <- leveneTest(stars ~ factor(review_group), data = biz, center = median)
+
+# Checks that do not assume equal variances
+welch_cat <- oneway.test(stars ~ category_group, data = biz)$statistic
+welch_price <- oneway.test(stars ~ price, data = biz)$statistic
+priced <- biz |> filter(price != "Not listed") |>
+  mutate(price = factor(price, levels = c("$", "$$", "$$$", "$$$$")),
+         category_group = relevel(factor(category_group), ref = "Restaurants & Food"))
+m_priced <- lm(stars ~ category_group + price, data = priced)
+pr <- grep("^price", names(coef(m_priced)))
+robust <- data.frame(level = 2:4, diff = coef(m_priced)[pr],
+                     se = sqrt(diag(vcov(m_priced)))[pr],
+                     robust_se = sqrt(diag(hccm(m_priced, type = "hc1")))[pr])
+res <- resid(m_both)
+skew <- mean((res - mean(res))^3) / sd(res)^3
+cat_sd <- tapply(biz$stars, biz$category_group, sd)
+
+cm <- function(g) cat_means$mean_stars[cat_means$category_group == g]
+pm <- function(p) price_means$mean_stars[price_means$price == p]
+R <- function(m) r2$r_squared[r2$model == m]
+bs <- function(d, col) bias_sum[[col]][bias_sum$definition == d]
+```
+
+```{=typst}
+#block[
+#set text(size: 9pt, weight: "bold")
+```
+
+*Abstract*---Star ratings guide consumer choices, but a platform-wide average mixes businesses of different types with
+very different numbers of reviews. Using the Yelp Open Dataset (`r big(nrow(biz))` businesses, `r big(n_reviews)`
+reviews), we ask whether a business's average rating differs by category and price range, and whether ratings are less
+spread out among businesses with more reviews. Category alone explains `r pct(R("category only"))` of the variance in
+ratings and price alone `r pct(R("price only"))`. Fast food rates lowest on average (`r f2(cm("Fast Food"))` stars) and
+Active Life highest (`r f2(cm("Active Life"))`). On a common set of businesses, restricting to experienced reviewers
+and removing each reviewer's usual rating level shrinks the gap between the highest and lowest category from
+`r f2(bs("all_reviews", "gap_highest_lowest"))` to `r f2(bs("reviewer_adjusted", "gap_highest_lowest"))` stars. The
+standard deviation of ratings falls from `r f2(vol$sd_stars[1])` stars for businesses with 5 to 9 reviews to
+`r f2(vol$sd_stars[5])` for those with 500 or more, and it falls with review count within every business-age group.
+These are associations in one snapshot of the data, not causal effects.
+
+*Index Terms*---online reviews, star ratings, response bias, funnel plot, Yelp
+
+```{=typst}
+]
+```
+
+# Introduction
+
+Online star ratings strongly influence where people eat, shop and get services, and for a small business a
+rating can matter a great deal. Yet the same rating can mean very different things. A 4.5-star business with
+15 reviews is not the same as a 4.5-star business with 500 reviews, and a 3.5 for a fast-food chain is not
+the same as a 3.5 for a spa. In this project we study the Yelp Open Dataset \[1\] to ask **what is associated with
+a business's Yelp star rating**.
+
+This matters in practice, because ratings are used by consumers to choose and by owners to judge their
+performance, and in theory, because the way ratings are generated (self-selected reviewers, very different
+numbers of reviews per business) affects what an average rating can tell us. Of the `r big(n_reviews)` reviews in the
+data, `r pct(five_share)` give 5 stars and `r pct(extreme_all)` give either 1 or 5 stars. This J-shaped pattern is
+consistent with **response bias**, in particular the tendency to choose the ends of a rating scale, but it does not
+prove it. We therefore check how far our comparison of categories depends on who is doing the rating. We also check
+whether the apparent reliability of heavily reviewed businesses is really a matter of how long they have been in
+business.
+
+# Literature Review
+
+Much research on Yelp treats the rating as a *cause*. Luca \[2\] combined Yelp data with restaurant revenue
+records from Washington State and used the fact that Yelp rounds average ratings to estimate that a one-star increase
+raises revenue by roughly 5 to 9 percent for independent restaurants, but not for chains. Anderson and Magruder \[3\]
+used the same rounding in a regression discontinuity design and found that an extra half star makes restaurants sell
+out their reservations noticeably more often. Both studies show that ratings matter, which makes it important to
+understand what is behind them.
+
+A second line of work questions how informative an average rating is. Hu, Zhang and Pavlou \[4\] show that
+product ratings tend to follow a J-shaped distribution and trace it to two kinds of self-selection: who buys, and who
+bothers to report. Schoenmueller, Netzer and Stahl \[5\] study more than 280 million reviews on 25 platforms, find
+that polarized distributions are common, and identify the tendency of people with extreme opinions to write reviews as
+a key driver. Separately, survey researchers have long studied *extreme response style*, a respondent's habit of using
+the end points of a scale \[6\].
+
+Our project treats the rating as the *outcome*. We ask how it differs across business categories and price ranges,
+how its reliability depends on the number of reviews, and how robust those answers are to reviewer habits and to
+business age.
+
+# Research Questions
+
+1. **Category and price.** Does a business's average star rating differ by category and price range, after
+   accounting for each other, and do the differences persist when we account for how individual reviewers rate?
+2. **Review volume and reliability.** Is the spread of business ratings smaller for businesses with more reviews,
+   and does this hold once business age is taken into account?
+
+# Data
+
+## Source and Cleaning
+
+We use the Yelp Open Dataset (January 2022 release), a secondary data source of newline-delimited JSON files \[1\].
+This report uses the business file (`r big(nrow(biz))` businesses) and the review file (`r big(n_reviews)` reviews).
+The raw files are too large to load into R, so we query them with DuckDB \[7\] and bring back one row per business.
+The analysis is done in R \[8\], with ggplot2 \[9\] for figures and car \[10\] for Levene's test.
+
+No businesses are removed, and every business has at least `r min(biz$review_count)` reviews. Cleaning adds three
+variables. Each business can list several categories, so we assign **one category group** using the first rule that
+matches, in this order: Fast Food; Restaurants & Food (including Nightlife); Beauty & Spas; Health & Medical; Active
+Life (including Fitness); Pets; Automotive; Home Services; Shopping; and Other / unknown. **Price range** (\$ to
+\$\$\$\$) is listed for `r pct(mean(biz$price != "Not listed"))` of businesses, mostly restaurants. We keep "Not
+listed" as its own group instead of imputing it. **Review count** is cut into five groups.
+
+## Variables
+
+The unit of analysis is the business. @tbl-vars lists the variables used.
+
+```{r}
+#| label: tbl-vars
+#| tbl-cap: "Variables used in the analysis"
+kable(tibble::tribble(
+  ~Variable, ~Role, ~Description,
+  "Stars", "Response", "Business rating, 1 to 5 in half steps",
+  "Category group", "Predictor (Q1)", "10 groups",
+  "Price range", "Predictor (Q1)", "Levels 1 to 4, or not listed",
+  "Review count", "Predictor (Q2)", "Reviews listed for the business",
+  "Business age", "Control (Q2)", "Years from first review to 19 Jan 2022",
+  "Reviewer's usual rating", "Adjustment (Q1)", "Mean of the reviewer's other reviews"))
+```
+
+## Exploratory Data Analysis
+
+Individual reviews pile up at the ends of the scale, especially at 5 stars (@fig-reviewstars). Review counts are very
+uneven: the median business has `r median(biz$review_count)` reviews, the largest has `r big(max(biz$review_count))`,
+and `r pct(mean(biz$review_count < 25))` have fewer than 25 (@fig-counts). @tbl-groups shows that the category groups
+differ greatly in size and in how often a price is listed.
+
+```{r}
+#| label: fig-reviewstars
+#| fig-cap: "Distribution of stars over all individual reviews."
+#| fig-width: 3.4
+#| fig-height: 1.8
+rev_stars |> group_by(stars) |> summarise(share = sum(n) / n_reviews) |>
+  ggplot(aes(factor(stars), share)) + geom_col(fill = navy) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Stars given in a review", y = "Share of reviews")
+```
+
+```{r}
+#| label: fig-counts
+#| fig-cap: "Number of reviews per business (log scale)."
+#| fig-width: 3.4
+#| fig-height: 1.8
+ggplot(biz, aes(review_count)) + geom_histogram(bins = 40, fill = navy) +
+  scale_x_log10(breaks = c(5, 10, 50, 100, 500, 2000, 7500)) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(x = "Number of reviews (log scale)", y = "Businesses")
+```
+
+```{r}
+#| label: tbl-groups
+#| tbl-cap: "Category groups"
+g <- biz |> group_by(category_group) |>
+  summarise(n = n(), sd = sd(stars), priced = mean(price != "Not listed")) |> arrange(desc(n))
+kable(g |> transmute(`Category group` = category_group, Businesses = big(n), `SD of stars` = f2(sd),
+                     `Price listed` = pct(priced)), align = "lrrr")
+```
+
+# Methods
+
+## Category and Price
+
+For business $i$ with category group $c(i)$ and price range $p(i)$, we fit the linear model
+
+$$ y_i = \mu + \alpha_{c(i)} + \beta_{p(i)} + \varepsilon_i $$
+
+where $y_i$ is the star rating. We compare nested models with F tests of three null hypotheses: (1) given price, all
+category effects $\alpha$ are equal; (2) given category, all price effects $\beta$ are equal; and (3) there is no
+category-by-price interaction. Price levels are compared among businesses that list one.
+
+The F tests assume independent businesses and errors that are normal with constant variance. These hold only roughly:
+ratings move in half-star steps, the residuals are skewed to the left (skewness `r f2(skew)`), the standard deviation
+of stars differs between categories (`r f2(min(cat_sd))` to `r f2(max(cat_sd))`), and locations of the same chain may
+not be independent. The sample is very large, which makes the estimated means close to normally distributed. We also
+check the conclusions with Welch's one-way tests and heteroskedasticity-robust standard errors (Appendix B).
+
+## Response Bias
+
+The data only contain people who chose to write a review, so we cannot correct for who stays silent. We can check
+differences in how *reviewers* use the scale. For reviewers with at least 5 reviews, we describe each reviewer using
+only their *other* reviews, and recompute business ratings three ways: (a) using only these experienced reviewers;
+(b) subtracting each reviewer's usual rating from each of their reviews (then adding back the overall mean); and
+(c) using only reviewers who give 1 or 5 stars in at most half of their other reviews. All definitions are compared on
+the same set of businesses, those with at least 3 reviews from each restricted group.
+
+## Review Volume
+
+The null hypothesis is that business ratings have the same spread in all five review-count groups. We test it with the
+Brown-Forsythe version of Levene's test, which measures distances from each group's median and so does not rely on
+normality. The test says whether spreads differ; the group standard deviations show in which direction. As a benchmark,
+we draw a funnel: if every business were equally good, about 95% of ratings would fall within
+
+$$ \bar{y} \pm 1.96 \, s / \sqrt{n_i} $$
+
+where $\bar{y}$ is the mean business rating, $s$ is the standard deviation of single reviews and $n_i$ is the
+business's review count.
+
+## Business Age
+
+Businesses that have existed longer have had more time to collect reviews, so review count and age are mixed together.
+The data have no opening date, so we use the years from a business's first review to the end of the data as a stand-in.
+We (a) repeat the spread comparison within age groups, (b) regress each business's distance from the median rating on
+review count with and without age, and (c) take only businesses with 100 or more reviews and compute their rating from
+their first 5, 10, 25, 50 and 100 reviews, so that the same businesses appear at every review count.
+
+## Limitations
+
+- All results are **associations** in one snapshot of the data, not causal effects.
+- Reviewers select themselves. Our reviewer checks cover differences among people who write, not those who do not.
+- Age is measured from the first review in the data. It understates the age of businesses that opened before their first
+  review, and it keeps counting after a business has closed.
+- Our category groups are a modelling choice, and a business with several categories counts only once.
+- Business ratings are rounded to half stars, and we do not use the review text.
+- The data cover a limited set of metropolitan areas chosen by Yelp, so results may not generalize nationally.
+
+# Results
+
+## Category and Price
+
+Category groups differ clearly (@fig-cat). Fast food has the lowest mean rating (`r f2(cm("Fast Food"))`) and Active
+Life the highest (`r f2(cm("Active Life"))`), followed by Pets (`r f2(cm("Pets"))`) and Beauty & Spas
+(`r f2(cm("Beauty & Spas"))`).
+
+```{r}
+#| label: fig-cat
+#| fig-cap: "Mean business rating by category group, with 95% confidence intervals. Dashed line: overall mean."
+#| fig-width: 3.4
+#| fig-height: 2.4
+ggplot(cat_means, aes(reorder(category_group, mean_stars), mean_stars)) +
+  geom_hline(yintercept = mean(biz$stars), linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.25, color = navy) +
+  geom_point(color = red, size = 1.6) + coord_flip() +
+  labs(x = NULL, y = "Mean business stars")
+```
+
+Among businesses that list a price, level 2 has the highest mean (`r f2(pm("$$"))`) and level 4 the lowest
+(`r f2(pm("$$$$"))`). Both remain so after adjusting for category, but level 1 then moves above level 3 (@tbl-price).
+
+```{r}
+#| label: tbl-price
+#| tbl-cap: "Ratings by price level (priced businesses)"
+pt <- price_means |> filter(price != "Not listed") |>
+  transmute(`Price level` = nchar(price), Businesses = big(businesses), `Mean stars` = f2(mean_stars),
+            `Adjusted difference` = c("reference", f2(price_adj$difference_from_one_dollar)))
+kable(pt, align = "crrr")
+```
+
+Category matters more than price, but neither explains much (@tbl-r2): category alone accounts for
+`r pct(R("category only"))` of the variation, price alone `r pct(R("price only"))`, and both together
+`r pct(R("category + price"))`. We reject the first two null hypotheses, since each predictor adds significantly to the
+other (category given price: F = `r big(round(F_cat))`; price given category: F = `r big(round(F_price))`; both
+p < 0.001). We also reject the third (interaction F = `r f1(F_int)`, p < 0.001), so the price pattern differs between
+categories, although the interaction raises R-squared only to `r pct(R("category x price"))`. Welch's tests agree
+(category F = `r big(round(welch_cat))`, price F = `r big(round(welch_price))`; both p < 0.001). With this many
+businesses, even small differences are statistically significant, so the size of each difference is more informative
+than its p-value.
+
+```{r}
+#| label: tbl-r2
+#| tbl-cap: "Variation in business ratings explained"
+kable(data.frame(Model = r2$model, `R-squared` = pct(r2$r_squared), check.names = FALSE), align = "lr")
+```
+
+## Response Bias
+
+Extreme ratings are not spread evenly (@tbl-extreme). Service categories have the highest share of 1- and 5-star
+reviews, and the share also falls as the business has more reviews, from `r pct(ex_vol$extreme_share[1])` for
+businesses with 5 to 9 reviews to `r pct(ex_vol$extreme_share[5])` for those with 500 or more.
+
+```{r}
+#| label: tbl-extreme
+#| tbl-cap: "Share of reviews that are 1 or 5 stars"
+kable(data.frame(`Category group` = ex_cat$category_group, Reviews = big(ex_cat$reviews),
+                 `1 or 5 stars` = pct(ex_cat$extreme_share), check.names = FALSE), align = "lrr")
+```
+
+The comparison of rating definitions uses `r big(cover$businesses_compared)` of the `r big(cover$businesses_total)`
+businesses (@tbl-bias). Experienced reviewers wrote `r pct(cover$share_reviews_experienced)` of reviews, and the
+moderate subset `r pct(cover$share_reviews_moderate)`. Three points stand out.
+
+- **The broad ordering holds.** Fast food is lowest and Active Life or Pets highest under every definition. The rank
+  correlation with the all-reviews ordering is at least
+  `r f2(floor(100 * min(bias_sum$rank_correlation_with_all)) / 100)`.
+- **The gaps shrink.** The distance between the highest and lowest category falls from
+  `r f2(bs("all_reviews", "gap_highest_lowest"))` stars with all reviews to
+  `r f2(bs("experienced", "gap_highest_lowest"))` with experienced reviewers and
+  `r f2(bs("reviewer_adjusted", "gap_highest_lowest"))` after also adjusting for each reviewer's usual rating. Category
+  R-squared falls from `r pct(bs("all_reviews", "r_squared_category"))` to
+  `r pct(bs("reviewer_adjusted", "r_squared_category"))`.
+- **Some lower-rated categories move up.** Compared with all reviews, Fast Food, Automotive, Health & Medical and Home
+  Services gain the most under the reviewer adjustment.
+
+```{r}
+#| label: tbl-bias
+#| tbl-cap: "Mean rating by category under four definitions: all reviews (All), experienced reviewers (Exp.), reviewer-adjusted (Adj.) and moderate reviewers (Mod.)"
+kable(bias_cat |> transmute(`Category group` = category_group, n = big(businesses),
+        All = f2(all_reviews), Exp. = f2(experienced), Adj. = f2(reviewer_adjusted),
+        Mod. = f2(moderate_reviewers)), align = "lrrrrr")
+```
+
+So part of the difference between categories is tied to who reviews them and how those people usually rate, but most of
+the gap remains. The adjustment should be read as a sensitivity check and not as a corrected rating. A reviewer's usual
+rating depends partly on which kinds of businesses they visit, so subtracting it may remove some real category
+differences. It also cannot say anything about customers who never write reviews.
+
+## Review Volume
+
+The spread of ratings falls steadily as reviews accumulate, from a standard deviation of `r f2(vol$sd_stars[1])` stars
+at 5 to 9 reviews to `r f2(vol$sd_stars[5])` at 500 or more (@tbl-vol). We reject the hypothesis of equal spread
+(Levene F = `r big(round(lev$"F value"[1]))`, p < 0.001). Part of this is expected, because an average of more reviews
+varies less. However, far more businesses fall outside the funnel than the 5% expected if all were equally good, from
+`r pct(vol$outside_funnel[1])` in the smallest group to `r pct(vol$outside_funnel[5])` in the largest (@fig-funnel).
+Businesses therefore differ in more than chance. The funnel uses the SD of all single reviews, which already includes
+differences between businesses, so it is, if anything, too wide.
+
+```{r}
+#| label: tbl-vol
+#| tbl-cap: "Spread of ratings by number of reviews"
+kable(vol |> transmute(Reviews = review_group, Businesses = big(businesses), SD = f2(sd_stars),
+        Mean = f2(mean_stars), `Outside funnel` = pct(outside_funnel)), align = "lrrrr")
+```
+
+```{r}
+#| label: fig-funnel
+#| fig-cap: "Business rating against number of reviews (30,000 random businesses). Red lines: 95% funnel if all businesses were equally good."
+#| fig-width: 3.4
+#| fig-height: 2.5
+set.seed(140)
+s <- biz[sample(nrow(biz), 30000), ]
+mu <- mean(biz$stars); sd_one <- sd(rep(rev_stars$stars, rev_stars$n))
+fun <- data.frame(review_count = 5:5000) |>
+  mutate(low = mu - 1.96 * sd_one / sqrt(review_count), high = mu + 1.96 * sd_one / sqrt(review_count))
+ggplot(s, aes(review_count, stars)) +
+  geom_jitter(height = 0.08, width = 0, size = 0.15, alpha = 0.2, color = navy) +
+  geom_line(data = fun, aes(y = low), color = red) + geom_line(data = fun, aes(y = high), color = red) +
+  scale_x_log10(breaks = c(5, 10, 50, 100, 500, 2000)) +
+  labs(x = "Number of reviews (log scale)", y = "Business stars")
+```
+
+## Business Age
+
+Review count and age are related: the median age rises from `r f1(age_vol$median_age_years[1])` years for businesses
+with 5 to 9 reviews to `r f1(age_vol$median_age_years[5])` for those with 500 or more (Spearman correlation
+`r f2(age_cor$spearman_age_reviews)`). Within every age group the spread still falls as review count rises
+(@tbl-age), so the pattern is not only an age effect. The smallest cell, young businesses with 500 or more reviews, has
+only `r min(spread_age$businesses)` businesses.
+
+```{r}
+#| label: tbl-age
+#| tbl-cap: "Standard deviation of stars by review count within age groups (years)"
+w <- spread_age |> mutate(cell = f2(sd_stars),
+        age_group = factor(age_group, c("under 3", "3 to 6", "6 to 10", "10+")),
+        review_group = factor(review_group, c("5-9", "10-24", "25-99", "100-499", "500+"))) |>
+  arrange(age_group, review_group) |>
+  tidyr::pivot_wider(id_cols = age_group, names_from = review_group, values_from = cell)
+names(w)[1] <- "Age / reviews"
+kable(w, align = "lrrrrr")
+```
+
+In the regression, each doubling of reviews is associated with a rating that is
+`r f3(-spread_mod$estimate[1])` stars closer to the median; adding age reduces this to
+`r f3(-spread_mod$estimate[2])`, and each additional year of age is separately associated with
+`r f3(-spread_mod$estimate[3])` stars closer.
+
+Holding the set of businesses fixed, the rating based on the first 5 reviews is on average
+`r f2(first_k$mean_distance_from_final[1])` stars from the business's rating over all its reviews, compared with
+`r f2(first_k$mean_distance_from_final[3])` stars after 25 (@tbl-firstk). The distance must shrink to some degree,
+because the first $k$ reviews are part of the full set. Two further patterns are worth noting. The mean rating drifts
+down from `r f2(first_k$mean_rating[1])` to `r f2(first_k$mean_rating[5])` as more reviews are included, so early
+reviews are more favourable than later ones. And the spread at 5 reviews among these businesses
+(`r f2(first_k$sd_rating[1])`) is smaller than among all businesses with 5 to 9 reviews (`r f2(vol$sd_stars[1])`),
+which suggests that businesses that go on to collect many reviews were already a different group early on.
+
+```{r}
+#| label: tbl-firstk
+#| tbl-cap: "Businesses with 100 or more reviews, rated on their first k reviews"
+kable(first_k |> transmute(`First k` = first_k_reviews, Businesses = big(businesses),
+        Mean = f2(mean_rating), SD = f2(sd_rating),
+        `Distance from final` = f2(mean_distance_from_final)), align = "rrrrr")
+```
+
+# Conclusion
+
+**Category and price.** Ratings differ by both category and price, and category is the stronger of the two, although
+most variation in ratings lies within categories. The ordering of categories is fairly stable when we account for
+reviewer habits, but the gaps between them shrink.
+
+**Review volume.** Ratings are much less spread out among businesses with more reviews. Older businesses tend to have
+more reviews, and age explains part of the relationship but not all of it. A rating based on only a few reviews should
+be read with more caution than the same rating based on hundreds.
+
+# Suggestions for Further Research
+
+Actual opening and closing dates would separate business age from review history better than our first-review measure.
+A model of individual reviews with both reviewer and business effects could separate reviewer habits from business
+differences in one step instead of through our adjustment. The review text could help show who writes extreme reviews
+and why. Further work could also treat locations of the same chain as related, and study how a business's ratings
+change over calendar time.
+
+# Potential Impact
+
+Because category and price are associated with ratings, comparing a business with its peers is fairer than comparing it
+with a platform-wide average, which matters to owners and to anyone building a ranking. Because ratings based on few
+reviews are so variable, platforms and consumers should treat them cautiously, for example by showing review counts or a
+measure of uncertainty next to the stars. For the course, the project also gives a reproducible pipeline for a dataset
+too large to hold in memory.
+
+# References {.unnumbered}
+
+```{=typst}
+#block[
+#set text(size: 8pt)
+#set par(first-line-indent: 0pt, hanging-indent: 1.8em, justify: false)
+```
+
+\[1\] Yelp Inc., "Yelp Open Dataset," 2022. \[Online\]. Available: <https://www.yelp.com/dataset>
+
+\[2\] M. Luca, "Reviews, reputation, and revenue: The case of Yelp.com," Harvard Business School, Boston, MA, USA,
+Working Paper 12-016, 2016.
+
+\[3\] M. Anderson and J. Magruder, "Learning from the crowd: Regression discontinuity estimates of the effects of an
+online review database," *Econ. J.*, vol. 122, no. 563, pp. 957--989, 2012, doi: 10.1111/j.1468-0297.2012.02512.x.
+
+\[4\] N. Hu, J. Zhang, and P. A. Pavlou, "Overcoming the J-shaped distribution of product reviews," *Commun. ACM*,
+vol. 52, no. 10, pp. 144--147, 2009, doi: 10.1145/1562764.1562800.
+
+\[5\] V. Schoenmueller, O. Netzer, and F. Stahl, "The polarity of online reviews: Prevalence, drivers and
+implications," *J. Marketing Res.*, vol. 57, no. 5, pp. 853--877, 2020, doi: 10.1177/0022243720941832.
+
+\[6\] E. A. Greenleaf, "Measuring extreme response style," *Public Opinion Quart.*, vol. 56, no. 3, pp. 328--351,
+1992, doi: 10.1086/269326.
+
+\[7\] H. Mühleisen and M. Raasveldt, "duckdb: DBI package for the DuckDB database management system," R package
+version 1.5.2, 2026. \[Online\]. Available: <https://CRAN.R-project.org/package=duckdb>
+
+\[8\] R Core Team, "R: A language and environment for statistical computing," R Foundation for Statistical Computing,
+Vienna, Austria, 2024. \[Online\]. Available: <https://www.R-project.org/>
+
+\[9\] H. Wickham, *ggplot2: Elegant Graphics for Data Analysis*. New York, NY, USA: Springer-Verlag, 2016.
+
+\[10\] J. Fox and S. Weisberg, *An R Companion to Applied Regression*, 3rd ed. Thousand Oaks, CA, USA: Sage, 2019.
+
+```{=typst}
+]
+#set page(columns: 1)
+#set par(first-line-indent: 0pt, spacing: 0.9em)
+```
+
+# Appendix A: Data Access and Codebook {.unnumbered}
+
+**Access.** Download the Yelp Open Dataset (January 2022 release) from <https://www.yelp.com/dataset> and place the JSON
+files in `code/data/raw/`. The data are not stored in our repository because of their size and Yelp's terms of use. The
+code is at <https://github.com/DanielSong05/Yelp_Project_140XP>. Run scripts 01, 03 and 04 from the project root, then
+render this report.
+
+**Codebook** for `code/data/business_clean.csv`, one row per business:
+
+```{r}
+#| label: codebook
+cb <- tibble::tribble(
+  ~Variable, ~Meaning,
+  "business_id", "Yelp identifier of the business",
+  "name, city, state", "As listed in the business file",
+  "state_group", "State if among the six largest, otherwise Other (not used in this report)",
+  "stars", "Business star rating, 1 to 5 in half steps",
+  "review_count", "Number of reviews listed for the business",
+  "log2_reviews", "Base-2 logarithm of review_count",
+  "review_group", "review_count grouped: 5-9, 10-24, 25-99, 100-499, 500+",
+  "is_open", "1 if open, 0 if closed (not used in this report)",
+  "category_group", "One of 10 groups, first matching rule",
+  "price", "One to four dollar signs, or Not listed",
+  "n_reviews", "Reviews found in the review file",
+  "n_extreme", "Of those, reviews with 1 or 5 stars")
+kable(cb)
+```
+
+# Appendix B: Model Checks {.unnumbered}
+
+The residuals of the category-and-price model are not normal (@fig-resid): ratings are bounded and move in half-star
+steps. Standard errors that allow unequal variances are close to the usual ones for price levels 2 and 3 and larger
+for level 4 (@tbl-robust), which does not change the conclusions.
+
+```{r}
+#| label: fig-resid
+#| fig-cap: "Residuals of the category-and-price model: histogram, and normal quantile plot for 5,000 random residuals."
+#| fig-width: 6.5
+#| fig-height: 2.4
+set.seed(140)
+par(mfrow = c(1, 2), mar = c(4, 4, 1, 1), cex = 0.7)
+hist(res, breaks = 40, col = navy, border = "white", main = "", xlab = "Residual (stars)")
+qq <- sample(res, 5000)
+qqnorm(qq, main = "", pch = 16, cex = 0.4, col = navy); qqline(qq, col = red)
+```
+
+```{r}
+#| label: tbl-robust
+#| tbl-cap: "Price differences from level 1, adjusted for category"
+kable(robust |> transmute(`Price level` = level, Difference = f3(diff), `Usual SE` = f3(se),
+                          `Robust SE` = f3(robust_se)), align = "crrr", row.names = FALSE)
+```
+
+# Appendix C: Code from Raw Data to Results {.unnumbered}
+
+```{r}
+#| label: code-appendix
+#| results: asis
+show <- function(path, stop_at = NULL) {
+  x <- readLines(file.path("..", path))
+  if (!is.null(stop_at)) { i <- grep(stop_at, x, fixed = TRUE)[1]; if (!is.na(i)) x <- x[seq_len(i - 1)] }
+  cat("\n\n**`", path, "`**\n\n```r\n", paste(x, collapse = "\n"), "\n```\n", sep = "")
+}
+show("code/01_prepare_data.R")
+# 03_analysis.R also contains an open/closed analysis that this report no longer uses
+show("code/03_analysis.R", stop_at = "# ---- Q3.")
+show("code/04_response_bias_and_age.R")
+```

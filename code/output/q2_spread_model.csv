@@ -1,0 +1,4 @@
+"model","term","estimate","se"
+"reviews only","doubling of reviews",-0.0708646725721911,0.000885834532166756
+"reviews + age","doubling of reviews",-0.0587294339756922,0.000913149010708692
+"reviews + age","one more year of age",-0.0203131750194094,0.000414931256136348

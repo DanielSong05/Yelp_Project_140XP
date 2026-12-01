@@ -1,0 +1,4 @@
+# Quarto build cache
+.quarto/
+*.knit.md
+Report.typ
